@@ -1,0 +1,242 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isApprovedCurrentUser() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        currentUserDoc().data.accountStatus == 'approved';
+    }
+
+    function isApprovedAdmin() {
+      return isApprovedCurrentUser() &&
+        currentUserDoc().data.role == 'administrator';
+    }
+
+    function isApprovedPlacementCoordinator() {
+      return isApprovedCurrentUser() &&
+        currentUserDoc().data.role == 'placement_coordinator';
+    }
+
+    function isApprovedStaffAdvisor(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) &&
+        get(/databases/$(database)/documents/users/$(uid)).data.role == 'staff_advisor' &&
+        get(/databases/$(database)/documents/users/$(uid)).data.accountStatus == 'approved';
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isValidIndianPhone(phone) {
+      return phone is string && phone.matches('^\\+91[0-9]{10}$');
+    }
+
+    function isValidDepartment(department) {
+      return department in [
+        'Information Technology',
+        'Computer Science',
+        'Electrical and Electronics',
+        'Electrical and Communication',
+        'Mechanical',
+        'Robotics & Artificial Intelligence'
+      ];
+    }
+
+    function hasValidCommonFields(uid) {
+      let data = request.resource.data;
+      return data.uid == uid &&
+        data.name is string && data.name.size() >= 2 &&
+        isValidEmail(data.email) &&
+        data.role is string &&
+        data.accountStatus is string &&
+        data.createdAt != null;
+    }
+
+    function hasPendingInitialApprovalFields() {
+      let data = request.resource.data;
+      return data.accountStatus == 'pending' &&
+        data.approvalStatus == 'pending' &&
+        data.approvedByUid == null &&
+        data.approvedAt == null;
+    }
+
+    // Student registrations require assigned Staff Advisor approval (never auto-approved).
+    function isSelfStudentPendingCreate(uid) {
+      let data = request.resource.data;
+      return isOwner(uid) &&
+        hasValidCommonFields(uid) &&
+        hasPendingInitialApprovalFields() &&
+        data.role == 'student' &&
+        isValidIndianPhone(data.phoneNumber) &&
+        data.dateOfBirth is string &&
+        isValidDepartment(data.department) &&
+        data.batch is string &&
+        data.currentSemester is int && data.currentSemester >= 1 && data.currentSemester <= 8 &&
+        data.cgpa is number && data.cgpa >= 0 && data.cgpa <= 10 &&
+        data.assignedStaffAdvisorUid is string &&
+        isApprovedStaffAdvisor(data.assignedStaffAdvisorUid);
+    }
+
+    // Student Coordinators (assigned Staff Advisor approval), Staff Advisors (Placement Coordinator approval),
+    // and Placement Coordinators (existing authorized workflow) register as pending.
+    function isSelfOtherRolePendingCreate(uid) {
+      let data = request.resource.data;
+      return isOwner(uid) &&
+        hasValidCommonFields(uid) &&
+        hasPendingInitialApprovalFields() &&
+        data.role in ['student_coordinator', 'staff_advisor', 'placement_coordinator'] &&
+        isValidIndianPhone(data.phoneNumber) &&
+        data.dateOfBirth is string &&
+        isValidDepartment(data.department) &&
+        (
+          data.role != 'student_coordinator' ||
+          (
+            data.currentSemester is int &&
+            data.currentSemester >= 1 &&
+            data.currentSemester <= 8 &&
+            data.assignedStaffAdvisorUid is string &&
+            isApprovedStaffAdvisor(data.assignedStaffAdvisorUid)
+          )
+        ) &&
+        (
+          data.role != 'staff_advisor' ||
+          (data.assignedClass is string && data.assignedClass.size() > 0)
+        );
+    }
+
+    function isValidApprovalDecision(uid) {
+      let existing = resource.data;
+      let next = request.resource.data;
+      return request.auth.uid != uid &&
+        existing.accountStatus == 'pending' &&
+        next.uid == existing.uid &&
+        next.name == existing.name &&
+        next.email == existing.email &&
+        next.role == existing.role &&
+        next.createdAt == existing.createdAt &&
+        next.accountStatus in ['approved', 'rejected'] &&
+        next.approvalStatus == next.accountStatus &&
+        next.approvedByUid == request.auth.uid &&
+        next.approvedAt != null &&
+        next.diff(existing).affectedKeys().hasOnly([
+          'accountStatus',
+          'approvalStatus',
+          'approvedByUid',
+          'approvedAt',
+          'rejectionReason'
+        ]);
+    }
+
+    match /users/{uid} {
+      // Read rules:
+      // - Owner can read own record
+      // - Approved Staff Advisor can read assigned Students & Student Coordinators
+      // - Approved Placement Coordinator can read Staff Advisors
+      // - Approved Administrator can read Placement Coordinators & Administrators
+      allow get: if isOwner(uid) ||
+        (
+          isApprovedCurrentUser() &&
+          currentUserDoc().data.role == 'staff_advisor' &&
+          resource.data.role in ['student', 'student_coordinator'] &&
+          resource.data.assignedStaffAdvisorUid == request.auth.uid
+        ) ||
+        (
+          isApprovedPlacementCoordinator() &&
+          resource.data.role == 'staff_advisor'
+        ) ||
+        (
+          isApprovedAdmin() &&
+          resource.data.role in ['placement_coordinator', 'administrator']
+        );
+
+      allow list: if (
+          resource.data.role == 'staff_advisor' &&
+          resource.data.accountStatus == 'approved'
+        ) ||
+        (
+          isApprovedCurrentUser() &&
+          currentUserDoc().data.role == 'staff_advisor' &&
+          resource.data.role in ['student', 'student_coordinator'] &&
+          resource.data.assignedStaffAdvisorUid == request.auth.uid
+        ) ||
+        (
+          isApprovedPlacementCoordinator() &&
+          resource.data.role == 'staff_advisor'
+        ) ||
+        (
+          isApprovedAdmin() &&
+          resource.data.role in ['placement_coordinator', 'administrator']
+        );
+
+      // Create rules:
+      // - Students, Student Coordinators, Staff Advisors, and Placement Coordinators self-create strictly as pending
+      // - Administrators may only provision Administrator or Placement Coordinator accounts
+      allow create: if isSelfStudentPendingCreate(uid) ||
+        isSelfOtherRolePendingCreate(uid) ||
+        (
+          isApprovedAdmin() &&
+          hasValidCommonFields(uid) &&
+          request.resource.data.role in ['administrator', 'placement_coordinator']
+        );
+
+      // Update rules:
+      // - No user can approve their own registration
+      // - Only assigned approved Staff Advisor can approve/reject Students and Student Coordinators
+      // - Only approved Placement Coordinator can approve/reject Staff Advisors
+      // - Only approved Administrator can approve/reject Placement Coordinators
+      // - Owners cannot modify role, status, email, or approval metadata
+      allow update: if (
+          isValidApprovalDecision(uid) &&
+          (
+            (
+              resource.data.role in ['student', 'student_coordinator'] &&
+              isApprovedCurrentUser() &&
+              currentUserDoc().data.role == 'staff_advisor' &&
+              resource.data.assignedStaffAdvisorUid == request.auth.uid
+            ) ||
+            (
+              resource.data.role == 'staff_advisor' &&
+              isApprovedPlacementCoordinator()
+            ) ||
+            (
+              resource.data.role == 'placement_coordinator' &&
+              isApprovedAdmin()
+            )
+          )
+        ) ||
+        (
+          isOwner(uid) &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.accountStatus == resource.data.accountStatus &&
+          request.resource.data.approvalStatus == resource.data.approvalStatus &&
+          request.resource.data.approvedByUid == resource.data.approvedByUid &&
+          request.resource.data.approvedAt == resource.data.approvedAt &&
+          request.resource.data.rejectionReason == resource.data.rejectionReason &&
+          request.resource.data.assignedStaffAdvisorUid == resource.data.assignedStaffAdvisorUid &&
+          request.resource.data.email == resource.data.email
+        );
+
+      allow delete: if isApprovedAdmin();
+    }
+
+    // Deny all other collections by default until future modules are approved.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
